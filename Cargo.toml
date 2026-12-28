@@ -1,0 +1,24 @@
+[package]
+name = "nimer-scan-cad"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Clean-room architectural raster scan plan tracer, wall pairer, and door/window/stair recognizer in Rust"
+repository = "https://github.com/roeehrl/nimer-scan-cad"
+readme = "README.md"
+keywords = ["cad", "architecture", "floorplan", "vectorization", "computer-vision"]
+categories = ["computer-vision", "multimedia::images", "science"]
+
+[lib]
+name = "nimer_scan_cad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nimer-scan-cad"
+path = "src/bin/nimer-scan-cad.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
