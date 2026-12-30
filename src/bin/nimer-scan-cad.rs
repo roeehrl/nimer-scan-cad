@@ -8,10 +8,10 @@
 //! - `benchmark [--count <N>] [--json]`
 //! - `generate-synthetic [--seed <N>] --out <image.png> [--gt <gt.json>]`
 
-use nimer_scan_cad::PipelineConfig;
+use nimer_scan_cad::preprocess::GrayBuffer;
 use nimer_scan_cad::synthetic::{generate_synthetic_plan, run_synthetic_benchmark};
-use nimer_scan_cad::trace_image_path;
 use nimer_scan_cad::types::ENGINE_VERSION;
+use nimer_scan_cad::{PipelineConfig, adaptive_config_for_image, trace_grayscale};
 use std::env;
 use std::fs;
 use std::process;
@@ -21,7 +21,7 @@ fn print_usage() {
         "nimer-scan-cad {ENGINE_VERSION} — Clean-room architectural raster scan plan tracer & recognizer
 
 USAGE:
-  nimer-scan-cad trace <image> [--px-per-meter <val>] [--out <doc.json>] [--report <report.json>] [--trace-out <trace.json>] [--json]
+  nimer-scan-cad trace <image> [--px-per-meter <val>] [--ortho-snap-deg <val>] [--dp-epsilon-px <val>] [--fixed-config] [--out <doc.json>] [--report <report.json>] [--trace-out <trace.json>] [--no-deskew] [--json]
   nimer-scan-cad benchmark [--count <N>] [--json]
   nimer-scan-cad generate-synthetic [--seed <N>] --out <plan.png> [--gt <ground_truth.json>]
   nimer-scan-cad --version | --help"
@@ -51,7 +51,10 @@ fn run() -> Result<(), String> {
             let mut out_report: Option<String> = None;
             let mut out_trace: Option<String> = None;
             let mut stdout_json = false;
-            let mut config = PipelineConfig::default();
+            let mut no_deskew = false;
+            let mut fixed_config = false;
+            let mut ortho_snap_override: Option<f64> = None;
+            let mut dp_epsilon_override: Option<f64> = None;
 
             let mut i = 1usize;
             while i < args.len() {
@@ -65,6 +68,29 @@ fn run() -> Result<(), String> {
                             .parse()
                             .map_err(|_| format!("invalid --px-per-meter value: {val_str}"))?;
                         px_per_meter = Some(val);
+                    }
+                    "--ortho-snap-deg" => {
+                        i += 1;
+                        let val_str = args.get(i).ok_or_else(|| {
+                            "--ortho-snap-deg requires a numeric value".to_string()
+                        })?;
+                        let val: f64 = val_str
+                            .parse()
+                            .map_err(|_| format!("invalid --ortho-snap-deg value: {val_str}"))?;
+                        ortho_snap_override = Some(val);
+                    }
+                    "--dp-epsilon-px" => {
+                        i += 1;
+                        let val_str = args.get(i).ok_or_else(|| {
+                            "--dp-epsilon-px requires a numeric value".to_string()
+                        })?;
+                        let val: f64 = val_str
+                            .parse()
+                            .map_err(|_| format!("invalid --dp-epsilon-px value: {val_str}"))?;
+                        dp_epsilon_override = Some(val);
+                    }
+                    "--fixed-config" => {
+                        fixed_config = true;
                     }
                     "--out" => {
                         i += 1;
@@ -91,7 +117,7 @@ fn run() -> Result<(), String> {
                         );
                     }
                     "--no-deskew" => {
-                        config.preprocess.enable_deskew = false;
+                        no_deskew = true;
                     }
                     "--json" => {
                         stdout_json = true;
@@ -114,8 +140,28 @@ fn run() -> Result<(), String> {
             }
 
             let img = image_path.ok_or_else(|| "missing <image> path for `trace`".to_string())?;
-            let bundle = trace_image_path(&img, px_per_meter, &config)
-                .map_err(|e| format!("failed to trace `{img}`: {e}"))?;
+            if let Some(s) = px_per_meter
+                && (!s.is_finite() || s <= 0.0)
+            {
+                return Err(format!("invalid --px-per-meter value: {s}"));
+            }
+            let (gray, fmt) =
+                GrayBuffer::from_path(&img).map_err(|e| format!("failed to trace `{img}`: {e}"))?;
+            let mut config = if fixed_config {
+                PipelineConfig::default()
+            } else {
+                adaptive_config_for_image(gray.width, gray.height, px_per_meter)
+            };
+            if no_deskew {
+                config.preprocess.enable_deskew = false;
+            }
+            if let Some(val) = ortho_snap_override {
+                config.vectorize.ortho_snap_tolerance_deg = val;
+            }
+            if let Some(val) = dp_epsilon_override {
+                config.vectorize.douglas_peucker_epsilon_px = val;
+            }
+            let bundle = trace_grayscale(&gray, px_per_meter, &fmt, &config);
 
             if let Some(doc_path) = &out_doc {
                 let json = serde_json::to_string_pretty(&bundle.document)

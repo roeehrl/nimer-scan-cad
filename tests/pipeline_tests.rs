@@ -521,3 +521,216 @@ fn synthetic_benchmark_end_to_end_accuracy_gate() {
         summary.rooms.f1
     );
 }
+
+#[test]
+fn preserves_real_angled_facade_and_snaps_only_micro_jitter() {
+    use nimer_scan_cad::{adaptive_config_for_image, trace_grayscale_adaptive};
+
+    let cfg = VectorizeConfig::default();
+    assert!((cfg.ortho_snap_tolerance_deg - 0.22).abs() < 1e-9);
+
+    // 1. Unit check: 1.5° wall is preserved, 0.15° micro-jitter snaps to exact 0°.
+    let a_angled = 1.5f64.to_radians();
+    let a_jitter = 0.15f64.to_radians();
+    let mut segs = vec![
+        nimer_scan_cad::vectorize::VectorSegment {
+            id: 0,
+            start: Point2::new(0.0, 0.0),
+            end: Point2::new(200.0 * a_angled.cos(), 200.0 * a_angled.sin()),
+            thickness_px: 12.0,
+            max_thickness_px: 12.0,
+            start_is_junction: false,
+            end_is_junction: false,
+        },
+        nimer_scan_cad::vectorize::VectorSegment {
+            id: 1,
+            start: Point2::new(0.0, 0.0),
+            end: Point2::new(200.0 * a_jitter.cos(), 200.0 * a_jitter.sin()),
+            thickness_px: 12.0,
+            max_thickness_px: 12.0,
+            start_is_junction: false,
+            end_is_junction: false,
+        },
+    ];
+    regularize_orthogonal_segments(&mut segs, cfg.ortho_snap_tolerance_deg);
+    let preserved_deg = (segs[0].end.y - segs[0].start.y)
+        .atan2(segs[0].end.x - segs[0].start.x)
+        .to_degrees()
+        .abs();
+    assert!(
+        (preserved_deg - 1.5).abs() < 1e-6,
+        "1.5 deg angled wall must not snap to 0 deg, got {preserved_deg:.4} deg"
+    );
+    assert!(
+        (segs[1].start.y - segs[1].end.y).abs() < 1e-9,
+        "0.15 deg micro-jitter must snap to exact horizontal"
+    );
+
+    // 2. End-to-end synthetic room with 3 orthogonal walls and a 1.5° angled north facade.
+    let w = 720u32;
+    let h = 520u32;
+    let mut gray = GrayBuffer::new(w, h, vec![245u8; (w * h) as usize]).unwrap();
+
+    let mut draw_thick_line = |ax: f64, ay: f64, bx: f64, by: f64, thick: f64| {
+        let half = 0.5 * thick;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = dx.hypot(dy);
+        let ux = dx / len;
+        let uy = dy / len;
+        let x0 = (ax.min(bx) - half - 2.0).floor().max(0.0) as u32;
+        let x1 = (ax.max(bx) + half + 2.0).ceil().min((w - 1) as f64) as u32;
+        let y0 = (ay.min(by) - half - 2.0).floor().max(0.0) as u32;
+        let y1 = (ay.max(by) + half + 2.0).ceil().min((h - 1) as f64) as u32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let rx = x as f64 - ax;
+                let ry = y as f64 - ay;
+                let along = rx * ux + ry * uy;
+                let perp = (-rx * uy + ry * ux).abs();
+                if along >= -half && along <= len + half && perp <= half {
+                    gray.set(x, y, 20);
+                }
+            }
+        }
+    };
+
+    // North facade rises by 520 * tan(1.5°) ≈ 13.6 px across 520 px span!
+    let rise = 520.0 * a_angled.tan();
+    draw_thick_line(100.0, 120.0, 620.0, 120.0 + rise, 12.0); // Angled north facade (+1.5°)
+    draw_thick_line(100.0, 400.0, 620.0, 400.0, 12.0); // South orthogonal
+    draw_thick_line(100.0, 120.0, 100.0, 400.0, 12.0); // West orthogonal
+    draw_thick_line(620.0, 120.0 + rise, 620.0, 400.0, 12.0); // East orthogonal
+
+    let mut run_cfg = adaptive_config_for_image(w, h, Some(50.0));
+    run_cfg.preprocess.enable_deskew = false;
+    let bundle = trace_grayscale(&gray, Some(50.0), "png", &run_cfg);
+    assert_eq!(bundle.trace.walls.len(), 4, "expected 4 walls");
+
+    let north_wall = bundle
+        .trace
+        .walls
+        .iter()
+        .min_by(|a, b| {
+            let ma = 0.5 * (a.start_px.y + a.end_px.y);
+            let mb = 0.5 * (b.start_px.y + b.end_px.y);
+            ma.total_cmp(&mb)
+        })
+        .expect("north wall");
+    let dy = north_wall.end_px.y - north_wall.start_px.y;
+    let dx = north_wall.end_px.x - north_wall.start_px.x;
+    let angle_deg = dy.atan2(dx).to_degrees();
+    let dev_from_h = angle_deg.abs().min((angle_deg.abs() - 180.0).abs());
+    assert!(
+        dev_from_h > 0.9 && dev_from_h < 2.2,
+        "north facade 1.5 deg angle must be preserved end-to-end, got {dev_from_h:.3} deg"
+    );
+
+    // Also verify default adaptive call runs cleanly without panics.
+    let adaptive_bundle = trace_grayscale_adaptive(&gray, Some(50.0), "png");
+    assert_eq!(adaptive_bundle.trace.rooms.len(), 1);
+}
+
+#[test]
+fn adaptive_config_recovers_walls_and_rooms_at_low_and_high_dpi() {
+    use nimer_scan_cad::{adaptive_config_for_image, trace_grayscale_adaptive};
+
+    // 1. Verify adaptive scaling formulas (both explicit px_per_meter and diagonal fallback).
+    let low_cfg = adaptive_config_for_image(420, 340, Some(25.0));
+    let ref_cfg = adaptive_config_for_image(920, 740, Some(50.0));
+    let high_cfg = adaptive_config_for_image(2520, 2040, Some(150.0));
+    assert!(
+        low_cfg.vectorize.douglas_peucker_epsilon_px < ref_cfg.vectorize.douglas_peucker_epsilon_px
+    );
+    assert!(
+        high_cfg.vectorize.douglas_peucker_epsilon_px
+            > ref_cfg.vectorize.douglas_peucker_epsilon_px
+    );
+    assert!(low_cfg.vectorize.min_spur_length_px < high_cfg.vectorize.min_spur_length_px);
+    assert!(low_cfg.recognize.min_wall_length_px < high_cfg.recognize.min_wall_length_px);
+    assert!(low_cfg.recognize.max_wall_thickness_px < high_cfg.recognize.max_wall_thickness_px);
+    assert!(low_cfg.recognize.min_room_area_px2 < high_cfg.recognize.min_room_area_px2);
+    assert!((high_cfg.vectorize.ortho_snap_tolerance_deg - 0.22).abs() < 1e-9);
+
+    let unset_2k = adaptive_config_for_image(1600, 1200, None); // diag = 2000 px -> scale = 1.0
+    let unset_4k = adaptive_config_for_image(3200, 2400, None); // diag = 4000 px -> scale = 2.0
+    assert!(
+        (unset_2k.recognize.min_wall_length_px - ref_cfg.recognize.min_wall_length_px).abs() < 1e-6
+    );
+    assert!(
+        (unset_4k.recognize.min_wall_length_px - 2.0 * unset_2k.recognize.min_wall_length_px).abs()
+            < 1e-6
+    );
+    assert!(
+        (unset_4k.recognize.min_room_area_px2 - 4.0 * unset_2k.recognize.min_room_area_px2).abs()
+            < 1e-6
+    );
+
+    // 2. Render identical 4-room plan (8.0 m x 6.0 m outer box + crossing interior walls)
+    //    at BOTH low DPI (25 px/m) and high DPI (150 px/m = 6x linear resolution!).
+    for ppm in [25.0f64, 150.0f64] {
+        let w = (12.0 * ppm).round() as u32;
+        let h = (10.0 * ppm).round() as u32;
+        let mut gray = GrayBuffer::new(w, h, vec![245u8; (w * h) as usize]).unwrap();
+
+        let draw_box_m = |g: &mut GrayBuffer, x0_m: f64, y0_m: f64, x1_m: f64, y1_m: f64| {
+            let x0 = (x0_m * ppm).round().max(0.0) as u32;
+            let y0 = (y0_m * ppm).round().max(0.0) as u32;
+            let x1 = (x1_m * ppm).round().min((w - 1) as f64) as u32;
+            let y1 = (y1_m * ppm).round().min((h - 1) as f64) as u32;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    g.set(x, y, 20);
+                }
+            }
+        };
+
+        let ext_half = 0.13; // 0.26 m exterior wall
+        let int_half = 0.09; // 0.18 m interior wall
+        draw_box_m(
+            &mut gray,
+            2.0 - ext_half,
+            2.0 - ext_half,
+            10.0 + ext_half,
+            2.0 + ext_half,
+        );
+        draw_box_m(
+            &mut gray,
+            2.0 - ext_half,
+            8.0 - ext_half,
+            10.0 + ext_half,
+            8.0 + ext_half,
+        );
+        draw_box_m(
+            &mut gray,
+            2.0 - ext_half,
+            2.0 - ext_half,
+            2.0 + ext_half,
+            8.0 + ext_half,
+        );
+        draw_box_m(
+            &mut gray,
+            10.0 - ext_half,
+            2.0 - ext_half,
+            10.0 + ext_half,
+            8.0 + ext_half,
+        );
+        // Crossing interior walls
+        draw_box_m(&mut gray, 6.0 - int_half, 2.0, 6.0 + int_half, 8.0);
+        draw_box_m(&mut gray, 2.0, 5.0 - int_half, 10.0, 5.0 + int_half);
+
+        let bundle = trace_grayscale_adaptive(&gray, Some(ppm), "png");
+        assert_eq!(
+            bundle.trace.walls.len(),
+            6,
+            "ppm={ppm}: expected 6 walls, got {}",
+            bundle.trace.walls.len()
+        );
+        assert_eq!(
+            bundle.trace.rooms.len(),
+            4,
+            "ppm={ppm}: expected 4 closed rooms, got {}",
+            bundle.trace.rooms.len()
+        );
+    }
+}

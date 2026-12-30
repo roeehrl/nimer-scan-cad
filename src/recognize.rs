@@ -76,6 +76,32 @@ impl Default for RecognitionConfig {
     }
 }
 
+impl RecognitionConfig {
+    /// Returns a `RecognitionConfig` whose pixel and area tolerances are scaled relative to
+    /// the `50 px/m` reference baseline.
+    pub fn for_scale(scale: f64) -> Self {
+        let s = scale.clamp(0.25, 8.0);
+        let d = Self::default();
+        Self {
+            calibration: d.calibration,
+            min_solid_wall_thickness_px: (d.min_solid_wall_thickness_px * s).max(2.2),
+            min_double_wall_thickness_px: (d.min_double_wall_thickness_px * s).max(2.5),
+            max_wall_thickness_px: (d.max_wall_thickness_px * s).max(10.0),
+            min_wall_length_px: (d.min_wall_length_px * s).max(5.0),
+            min_door_width_px: (d.min_door_width_px * s).max(6.0),
+            max_door_width_px: d.max_door_width_px * s,
+            min_window_width_px: (d.min_window_width_px * s).max(6.0),
+            max_window_width_px: d.max_window_width_px * s,
+            min_stair_treads: d.min_stair_treads,
+            min_stair_width_px: (d.min_stair_width_px * s).max(8.0),
+            max_stair_width_px: d.max_stair_width_px * s,
+            min_stair_tread_depth_px: (d.min_stair_tread_depth_px * s).max(2.5),
+            max_stair_tread_depth_px: d.max_stair_tread_depth_px * s,
+            min_room_area_px2: (d.min_room_area_px2 * s * s).max(150.0),
+        }
+    }
+}
+
 // ============================================================================
 // Geometric Helpers
 // ============================================================================
@@ -174,6 +200,7 @@ fn consolidate_collinear_segments(
     raw: &[VectorSegment],
     solid_thresh: f64,
     max_gap_px: f64,
+    tol_scale: f64,
 ) -> Vec<VectorSegment> {
     let mut segs = raw.to_vec();
     loop {
@@ -207,7 +234,9 @@ fn consolidate_collinear_segments(
                     if cur_is_solid != cand_is_solid {
                         continue;
                     }
-                    if cur_is_solid && (cur.thickness_px - cand.thickness_px).abs() > 4.5 {
+                    if cur_is_solid
+                        && (cur.thickness_px - cand.thickness_px).abs() > 4.5 * tol_scale
+                    {
                         continue;
                     }
                     if undirected_angle_diff(cur.angle_rad(), cand.angle_rad())
@@ -218,7 +247,7 @@ fn consolidate_collinear_segments(
 
                     let lat_a = (dot(cand.start, normal) - c_lat).abs();
                     let lat_b = (dot(cand.end, normal) - c_lat).abs();
-                    let lat_tol = if cur_is_solid { 3.5 } else { 2.4 };
+                    let lat_tol = if cur_is_solid { 3.5 } else { 2.4 } * tol_scale;
                     if lat_a > lat_tol || lat_b > lat_tol {
                         continue;
                     }
@@ -1926,7 +1955,8 @@ fn draw_thick_barrier_segment(
     }
 }
 
-/// Traces ordered outer boundary contour of component `label_id` using Moore-Neighbor tracing.
+/// Traces ordered outer boundary contour of component `label_id` using Moore-Neighbor tracing
+/// with Jacob's stopping criterion.
 fn trace_component_contour(
     labels: &[i32],
     w: usize,
@@ -1945,10 +1975,12 @@ fn trace_component_contour(
         (1, -1),
     ];
 
-    let mut contour = Vec::with_capacity(256);
-    let mut cur = (start.0 as i32, start.1 as i32);
+    let start_pos = (start.0 as i32, start.1 as i32);
     // Entered `start` from West `(start.0 - 1, start.1)`, which is direction index 4 `(-1, 0)`.
-    let mut backtrack_dir = 4usize;
+    let start_backtrack = 4usize;
+    let mut contour = Vec::with_capacity(256);
+    let mut cur = start_pos;
+    let mut backtrack_dir = start_backtrack;
     let max_iters = w * h * 2;
 
     for _ in 0..max_iters {
@@ -1964,15 +1996,23 @@ fn trace_component_contour(
                 && (ny as usize) < h
                 && labels[(ny as usize) * w + (nx as usize)] == label_id
             {
-                let prev_dir = (d_idx + 7) % 8;
-                found_next = Some(((nx, ny), prev_dir));
+                // Direction from `next` to the background pixel just before `next` in `cur`'s CW scan.
+                let next_backtrack = if d_idx % 2 == 0 {
+                    (d_idx + 6) % 8
+                } else {
+                    (d_idx + 5) % 8
+                };
+                found_next = Some(((nx, ny), next_backtrack));
                 break;
             }
         }
         let Some((next_pos, next_backtrack)) = found_next else {
             break;
         };
-        if next_pos == (start.0 as i32, start.1 as i32) && contour.len() > 4 {
+        if next_pos == start_pos && next_backtrack == start_backtrack && contour.len() > 2 {
+            break;
+        }
+        if next_pos == start_pos && contour.len() > 4 && backtrack_dir == start_backtrack {
             break;
         }
         cur = next_pos;
@@ -2110,7 +2150,8 @@ fn detect_rooms(
             }
 
             let raw_contour = trace_component_contour(&labels, w, h, room_label, (x, y));
-            let mut simplified = douglas_peucker(&raw_contour, 2.8);
+            let dp_tol = (2.8 * (config.min_wall_length_px / 14.0)).clamp(1.5, 6.0);
+            let mut simplified = douglas_peucker(&raw_contour, dp_tol);
             if simplified.len() > 3 && simplified.first() == simplified.last() {
                 simplified.pop();
             }
@@ -2744,8 +2785,13 @@ pub fn recognize_plan(
     sheet_name: &str,
     config: &RecognitionConfig,
 ) -> ScanTraceBundle {
-    let consolidated_segs =
-        consolidate_collinear_segments(&vec_out.segments, config.min_solid_wall_thickness_px, 5.5);
+    let tol_scale = (config.min_wall_length_px / 14.0).clamp(0.4, 8.0);
+    let consolidated_segs = consolidate_collinear_segments(
+        &vec_out.segments,
+        config.min_solid_wall_thickness_px,
+        5.5 * tol_scale,
+        tol_scale,
+    );
 
     let mut claimed_segs: BTreeSet<usize> = BTreeSet::new();
     let mut claimed_arcs: BTreeSet<usize> = BTreeSet::new();
@@ -2816,7 +2862,7 @@ pub fn recognize_plan(
     // 7. Preserve remaining unclaimed lines/arcs in `unclassified` so nothing disappears silently.
     let mut unclassified = Vec::new();
     for (idx, seg) in consolidated_segs.iter().enumerate() {
-        if !claimed_segs.contains(&idx) && seg.length() >= 8.0 {
+        if !claimed_segs.contains(&idx) && seg.length() >= 8.0 * tol_scale {
             unclassified.push(UnclassifiedPrimitive::Line {
                 start_px: seg.start,
                 end_px: seg.end,

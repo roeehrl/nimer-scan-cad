@@ -37,6 +37,72 @@ pub struct PipelineConfig {
     pub recognize: RecognitionConfig,
 }
 
+/// Computes DPI-aware pixel tolerances for an image of size `(width, height)`.
+///
+/// - When `px_per_meter` is provided (`> 0`), scales tolerances linearly relative to the
+///   `50.0 px/m` reference baseline (and area tolerances quadratically).
+/// - When `px_per_meter` is `None`, scales tolerances from the image diagonal relative to
+///   a `2000 px` reference sheet.
+///
+/// `ortho_snap_tolerance_deg` always stays at `0.22°` (micro-jitter only) so real angled
+/// facades (`1°–2°+`) are preserved.
+pub fn adaptive_config_for_image(
+    width: u32,
+    height: u32,
+    px_per_meter: Option<f64>,
+) -> PipelineConfig {
+    let scale = match px_per_meter {
+        Some(ppm) if ppm.is_finite() && ppm > 0.0 => ppm / 50.0,
+        _ => (width as f64).hypot(height as f64) / 2000.0,
+    }
+    .clamp(0.25, 8.0);
+
+    PipelineConfig {
+        preprocess: PreprocessConfig::for_scale(scale),
+        vectorize: VectorizeConfig::for_scale(scale),
+        recognize: RecognitionConfig::for_scale(scale),
+    }
+}
+
+/// Traces an in-memory `GrayBuffer` using DPI-aware adaptive tolerances computed via
+/// `adaptive_config_for_image`.
+pub fn trace_grayscale_adaptive(
+    gray: &GrayBuffer,
+    px_per_meter: Option<f64>,
+    format_name: &str,
+) -> ScanTraceBundle {
+    let cfg = adaptive_config_for_image(gray.width, gray.height, px_per_meter);
+    trace_grayscale(gray, px_per_meter, format_name, &cfg)
+}
+
+/// Decodes and traces an encoded PNG, JPEG, or TIFF byte buffer using DPI-aware adaptive tolerances.
+pub fn trace_image_bytes_adaptive(
+    bytes: &[u8],
+    px_per_meter: Option<f64>,
+) -> Result<ScanTraceBundle, ScanError> {
+    if let Some(s) = px_per_meter
+        && (!s.is_finite() || s <= 0.0)
+    {
+        return Err(ScanError::InvalidScale(s));
+    }
+    let (gray, fmt) = GrayBuffer::from_encoded_bytes(bytes)?;
+    Ok(trace_grayscale_adaptive(&gray, px_per_meter, &fmt))
+}
+
+/// Reads and traces a PNG, JPEG, or TIFF raster image from disk using DPI-aware adaptive tolerances.
+pub fn trace_image_path_adaptive(
+    path: impl AsRef<Path>,
+    px_per_meter: Option<f64>,
+) -> Result<ScanTraceBundle, ScanError> {
+    if let Some(s) = px_per_meter
+        && (!s.is_finite() || s <= 0.0)
+    {
+        return Err(ScanError::InvalidScale(s));
+    }
+    let (gray, fmt) = GrayBuffer::from_path(path)?;
+    Ok(trace_grayscale_adaptive(&gray, px_per_meter, &fmt))
+}
+
 /// Traces an in-memory `GrayBuffer` into a `ScanTraceBundle` (`ScanTraceResult`,
 /// `CanonicalDocument`, and `FileReport`).
 ///

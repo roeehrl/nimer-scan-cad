@@ -58,8 +58,30 @@ impl Default for VectorizeConfig {
             max_arc_rms_error_px: 1.45,
             min_arc_radius_px: 8.0,
             max_arc_radius_px: 800.0,
-            ortho_snap_tolerance_deg: 3.5,
+            ortho_snap_tolerance_deg: 0.22,
             min_segment_length_px: 3.0,
+        }
+    }
+}
+
+impl VectorizeConfig {
+    /// Returns a `VectorizeConfig` whose pixel tolerances are scaled relative to the
+    /// `50 px/m` reference baseline while keeping `ortho_snap_tolerance_deg` at `0.22°`.
+    pub fn for_scale(scale: f64) -> Self {
+        let s = scale.clamp(0.25, 8.0);
+        let d = Self::default();
+        Self {
+            thinning: d.thinning,
+            min_spur_length_px: (d.min_spur_length_px * s).max(2.0),
+            corner_window_px: ((d.corner_window_px as f64) * s).round().clamp(4.0, 24.0) as usize,
+            corner_split_angle_deg: d.corner_split_angle_deg,
+            douglas_peucker_epsilon_px: (d.douglas_peucker_epsilon_px * s).clamp(0.75, 10.0),
+            min_arc_sagitta_px: (d.min_arc_sagitta_px * s).max(1.2),
+            max_arc_rms_error_px: (d.max_arc_rms_error_px * s).clamp(0.9, 6.0),
+            min_arc_radius_px: (d.min_arc_radius_px * s).max(4.0),
+            max_arc_radius_px: d.max_arc_radius_px * s,
+            ortho_snap_tolerance_deg: d.ortho_snap_tolerance_deg,
+            min_segment_length_px: (d.min_segment_length_px * s).max(2.0),
         }
     }
 }

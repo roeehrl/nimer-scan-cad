@@ -280,6 +280,44 @@ impl Default for PreprocessConfig {
     }
 }
 
+impl PreprocessConfig {
+    /// Returns a `PreprocessConfig` whose adaptive threshold window scales with image DPI
+    /// so thick solid walls at high resolution are never hollowed out.
+    pub fn for_scale(scale: f64) -> Self {
+        let s = scale.clamp(0.25, 8.0);
+        let d = Self::default();
+        let threshold = match d.threshold {
+            AdaptiveThresholdMethod::Sauvola {
+                window_radius,
+                k,
+                dynamic_range,
+                contrast_floor,
+            } => AdaptiveThresholdMethod::Sauvola {
+                window_radius: ((window_radius as f64) * s).round().clamp(12.0, 96.0) as u32,
+                k,
+                dynamic_range,
+                contrast_floor,
+            },
+            AdaptiveThresholdMethod::Bradley { window_radius, t } => {
+                AdaptiveThresholdMethod::Bradley {
+                    window_radius: ((window_radius as f64) * s).round().clamp(12.0, 96.0) as u32,
+                    t,
+                }
+            }
+        };
+        Self {
+            auto_invert_blueprint: d.auto_invert_blueprint,
+            enable_deskew: d.enable_deskew,
+            max_skew_deg: d.max_skew_deg,
+            threshold,
+            min_component_pixels: ((d.min_component_pixels as f64) * s)
+                .round()
+                .clamp(4.0, 48.0) as usize,
+            pinhole_neighbor_threshold: d.pinhole_neighbor_threshold,
+        }
+    }
+}
+
 /// Output of the preprocessing stage.
 #[derive(Debug, Clone)]
 pub struct PreprocessOutput {
