@@ -734,3 +734,72 @@ fn adaptive_config_recovers_walls_and_rooms_at_low_and_high_dpi() {
         );
     }
 }
+
+#[test]
+fn v033_opening_derived_pose_and_serde_defaults() {
+    use nimer_scan_cad::preprocess::GrayBuffer;
+    use nimer_scan_cad::trace_grayscale_adaptive;
+
+    let (w, h) = (1200u32, 800u32);
+    let mut gray = GrayBuffer::new(w, h, vec![255u8; (w * h) as usize]).unwrap();
+    let draw_line = |g: &mut GrayBuffer, x0: f64, y0: f64, x1: f64, y1: f64, half_t: i32| {
+        let steps = ((x1 - x0).hypot(y1 - y0).ceil() as usize).max(1);
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let cx = (x0 + (x1 - x0) * t).round() as i32;
+            let cy = (y0 + (y1 - y0) * t).round() as i32;
+            for dy in -half_t..=half_t {
+                for dx in -half_t..=half_t {
+                    let px = cx + dx;
+                    let py = cy + dy;
+                    if px >= 0 && px < w as i32 && py >= 0 && py < h as i32 {
+                        g.set(px as u32, py as u32, 0);
+                    }
+                }
+            }
+        }
+    };
+
+    let ht = 7;
+    // Outer rectangle with a single interior wall and a 90px door swing arc.
+    draw_line(&mut gray, 100.0, 100.0, 1100.0, 100.0, ht);
+    draw_line(&mut gray, 1100.0, 100.0, 1100.0, 700.0, ht);
+    draw_line(&mut gray, 100.0, 700.0, 1100.0, 700.0, ht);
+    draw_line(&mut gray, 100.0, 100.0, 100.0, 700.0, ht);
+    // Partition wall with a door gap from y=340..430 and slightly tilted short stub.
+    draw_line(&mut gray, 600.0, 100.0, 600.0, 340.0, ht);
+    draw_line(&mut gray, 602.0, 430.0, 600.0, 465.0, ht);
+    draw_line(&mut gray, 600.0, 465.0, 600.0, 700.0, ht);
+    // Door leaf + quarter-circle swing arc (hinge at 600, 340).
+    draw_line(&mut gray, 600.0, 340.0, 690.0, 340.0, 1);
+    for deg in 0..=90 {
+        let a = (deg as f64).to_radians();
+        let px = 600.0 + 90.0 * a.cos();
+        let py = 340.0 + 90.0 * a.sin();
+        draw_line(&mut gray, px, py, px, py, 1);
+    }
+
+    let bundle = trace_grayscale_adaptive(&gray, Some(100.0), "png");
+    assert!(!bundle.document.building.openings.is_empty());
+    for op in &bundle.document.building.openings {
+        let center = op
+            .derived_center
+            .expect("BuildingOpening must emit derived_center");
+        let rot_deg = op
+            .derived_rotation_deg
+            .expect("BuildingOpening must emit derived_rotation_deg");
+        assert!(center[0].is_finite() && center[1].is_finite());
+        assert!(rot_deg.is_finite());
+        assert_ne!(op.host, "unhosted", "door should host onto merged wall");
+
+        // Backwards-compatible serde without derived_center / derived_rotation_deg.
+        let mut json = serde_json::to_value(op).expect("serialize opening");
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("derived_center");
+        obj.remove("derived_rotation_deg");
+        let decoded: nimer_scan_cad::types::BuildingOpening =
+            serde_json::from_value(json).expect("deserialize legacy opening");
+        assert!(decoded.derived_center.is_none());
+        assert!(decoded.derived_rotation_deg.is_none());
+    }
+}

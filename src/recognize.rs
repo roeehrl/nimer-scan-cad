@@ -1640,13 +1640,32 @@ fn bridge_walls_across_openings_and_heal_corners(
                         continue;
                     }
                     let cand = &spans[j];
-                    if undirected_angle_diff(cur.angle_rad(), cand.angle_rad())
-                        > 1.5f64.to_radians()
-                    {
-                        continue;
-                    }
                     let avg_t = 0.5 * (cur.thickness_px + cand.thickness_px);
                     if (cur.thickness_px - cand.thickness_px).abs() > 0.45 * avg_t + 4.5 {
+                        continue;
+                    }
+                    let min_len = cur.length().min(cand.length());
+                    let ang_diff = undirected_angle_diff(cur.angle_rad(), cand.angle_rad());
+                    let short_stub_aligned = if min_len <= 3.5 * avg_t
+                        && ang_diff <= 12.0f64.to_radians()
+                    {
+                        // Short pixel-quantized wall stubs have noisy direction angles; allow
+                        // merging only when both endpoints stay collinear with the longer wall.
+                        let (long_s, long_e, short_s, short_e) = if cur.length() >= cand.length() {
+                            (cur.start, cur.end, cand.start, cand.end)
+                        } else {
+                            (cand.start, cand.end, cur.start, cur.end)
+                        };
+                        let l_axis = canonical_axis(long_s, long_e);
+                        let l_norm = Point2::new(-l_axis.y, l_axis.x);
+                        let l_lat = 0.5 * (dot(long_s, l_norm) + dot(long_e, l_norm));
+                        let tol = 0.55 * avg_t + 4.0;
+                        (dot(short_s, l_norm) - l_lat).abs() <= tol
+                            && (dot(short_e, l_norm) - l_lat).abs() <= tol
+                    } else {
+                        false
+                    };
+                    if ang_diff > 1.5f64.to_radians() && !short_stub_aligned {
                         continue;
                     }
                     let b_lat = 0.5 * (dot(cand.start, normal) + dot(cand.end, normal));
@@ -2468,6 +2487,10 @@ fn build_canonical_document_and_report(
             ext,
         });
 
+        let door_mid_px = d.hinge_px.midpoint(d.latch_px);
+        let door_rot_deg = (d.latch_px.y - d.hinge_px.y)
+            .atan2(d.latch_px.x - d.hinge_px.x)
+            .to_degrees();
         openings.push(BuildingOpening {
             id: d.id.clone(),
             label: d.label.clone(),
@@ -2487,6 +2510,8 @@ fn build_canonical_document_and_report(
                 direction: d.swing_direction,
                 angle_rad: d.swing_arc_px.sweep_rad,
             }),
+            derived_center: Some([door_mid_px.x / ppm, door_mid_px.y / ppm]),
+            derived_rotation_deg: Some(door_rot_deg),
             refs,
             lock: None,
         });
@@ -2542,6 +2567,10 @@ fn build_canonical_document_and_report(
             ext,
         });
 
+        let win_mid_px = win.start_px.midpoint(win.end_px);
+        let win_rot_deg = (win.end_px.y - win.start_px.y)
+            .atan2(win.end_px.x - win.start_px.x)
+            .to_degrees();
         openings.push(BuildingOpening {
             id: win.id.clone(),
             label: win.label.clone(),
@@ -2557,6 +2586,8 @@ fn build_canonical_document_and_report(
             height: Val::unconfirmed_default(1.20, "window height not readable from 2D plan scan"),
             sill: Val::unconfirmed_default(0.90, "window sill not readable from 2D plan scan"),
             swing: None,
+            derived_center: Some([win_mid_px.x / ppm, win_mid_px.y / ppm]),
+            derived_rotation_deg: Some(win_rot_deg),
             refs,
             lock: None,
         });

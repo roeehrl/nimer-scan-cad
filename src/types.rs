@@ -673,6 +673,12 @@ pub struct BuildingOpening {
     pub height: Val<f64>,
     pub sill: Val<f64>,
     pub swing: Option<SwingRecord>,
+    /// Derived opening center in metres (hinge/latch midpoint for doors, start/end midpoint for windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_center: Option<[f64; 2]>,
+    /// Derived opening axis angle in degrees (counter-clockwise from +X in document coordinates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_rotation_deg: Option<f64>,
     pub refs: Vec<Ref>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock: Option<serde_json::Value>,
