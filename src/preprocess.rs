@@ -79,21 +79,26 @@ impl GrayBuffer {
         self.data[(y as usize) * w + (x as usize)] = val;
     }
 
-    /// Loads PNG, JPEG, or TIFF from disk into a `GrayBuffer`.
-    pub fn from_path(path: impl AsRef<Path>) -> Result<(Self, String), ScanError> {
-        let reader = ImageReader::open(path.as_ref())?.with_guessed_format()?;
-        let fmt = reader
-            .format()
-            .map(|f| format!("{f:?}").to_lowercase())
-            .unwrap_or_else(|| "raster".to_string());
-        let dyn_img = reader.decode()?;
-        let luma = dyn_img.into_luma8();
-        let (width, height) = luma.dimensions();
-        Ok((Self::new(width, height, luma.into_raw())?, fmt))
+    /// Loads PNG, JPEG, or TIFF from disk into a `GrayBuffer`, plus optional DPI metadata.
+    pub fn from_path_with_dpi(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, String, Option<f64>), ScanError> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_encoded_bytes_with_dpi(&bytes)
     }
 
-    /// Decodes PNG, JPEG, or TIFF from an in-memory byte slice.
-    pub fn from_encoded_bytes(bytes: &[u8]) -> Result<(Self, String), ScanError> {
+    /// Loads PNG, JPEG, or TIFF from disk into a `GrayBuffer`.
+    pub fn from_path(path: impl AsRef<Path>) -> Result<(Self, String), ScanError> {
+        let (buf, fmt, _) = Self::from_path_with_dpi(path)?;
+        Ok((buf, fmt))
+    }
+
+    /// Decodes PNG, JPEG, or TIFF from an in-memory byte slice, also extracting DPI metadata
+    /// from PNG `pHYs`, JPEG JFIF `APP0`, or TIFF IFD resolution tags when present.
+    pub fn from_encoded_bytes_with_dpi(
+        bytes: &[u8],
+    ) -> Result<(Self, String, Option<f64>), ScanError> {
+        let dpi = extract_image_dpi(bytes);
         let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let fmt = reader
             .format()
@@ -102,7 +107,13 @@ impl GrayBuffer {
         let dyn_img = reader.decode()?;
         let luma = dyn_img.into_luma8();
         let (width, height) = luma.dimensions();
-        Ok((Self::new(width, height, luma.into_raw())?, fmt))
+        Ok((Self::new(width, height, luma.into_raw())?, fmt, dpi))
+    }
+
+    /// Decodes PNG, JPEG, or TIFF from an in-memory byte slice.
+    pub fn from_encoded_bytes(bytes: &[u8]) -> Result<(Self, String), ScanError> {
+        let (buf, fmt, _) = Self::from_encoded_bytes_with_dpi(bytes)?;
+        Ok((buf, fmt))
     }
 
     /// Encodes this greyscale buffer as PNG bytes.
@@ -754,7 +765,179 @@ pub fn estimate_skew_angle_deg(mask: &BinaryMask, max_skew_deg: f64) -> f64 {
         }
     }
 
+    // Gate deskew by orthogonal peak ratio vs median coarse sharpness so
+    // non-Manhattan wings or isotropic plans are not erroneously rotated.
+    if !coarse_scores.is_empty() {
+        let mut sorted: Vec<f64> = coarse_scores.iter().map(|&(_, s)| s).collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let median_score = sorted[sorted.len() / 2];
+        if median_score > 0.0 && best_score < median_score * 1.15 {
+            return 0.0;
+        }
+    }
+
     best_deg
+}
+
+/// Extracts horizontal/vertical resolution in DPI from PNG `pHYs`, JPEG JFIF `APP0`,
+/// or TIFF IFD metadata headers without decoding pixel data.
+pub fn extract_image_dpi(bytes: &[u8]) -> Option<f64> {
+    // 1. PNG `pHYs` chunk (pixels per unit X, pixels per unit Y, unit specifier: 1 = meter)
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let mut pos = 8usize;
+        while pos + 12 <= bytes.len() {
+            let len =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let kind = &bytes[pos + 4..pos + 8];
+            let data_start = pos + 8;
+            let data_end = data_start.checked_add(len)?;
+            if data_end > bytes.len() {
+                break;
+            }
+            if kind == b"pHYs" && len == 9 {
+                let px_x = u32::from_be_bytes([
+                    bytes[data_start],
+                    bytes[data_start + 1],
+                    bytes[data_start + 2],
+                    bytes[data_start + 3],
+                ]);
+                let px_y = u32::from_be_bytes([
+                    bytes[data_start + 4],
+                    bytes[data_start + 5],
+                    bytes[data_start + 6],
+                    bytes[data_start + 7],
+                ]);
+                let unit = bytes[data_start + 8];
+                if unit == 1 && px_x > 0 && px_y > 0 {
+                    let ppm = 0.5 * (px_x as f64 + px_y as f64);
+                    let dpi = ppm * 0.0254;
+                    if (10.0..=2400.0).contains(&dpi) {
+                        return Some(dpi);
+                    }
+                }
+                break;
+            }
+            if kind == b"IDAT" || kind == b"IEND" {
+                break;
+            }
+            pos = data_end.checked_add(4)?;
+        }
+        return None;
+    }
+
+    // 2. JPEG JFIF `APP0` marker (units: 1 = dots/inch, 2 = dots/cm)
+    if bytes.len() >= 20 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 4 <= bytes.len() {
+            if bytes[pos] != 0xFF {
+                break;
+            }
+            let marker = bytes[pos + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
+                break;
+            }
+            if marker == 0xE0 && seg_len >= 14 {
+                let d = &bytes[pos + 4..pos + 2 + seg_len];
+                if d.starts_with(b"JFIF\0") && d.len() >= 12 {
+                    let units = d[7];
+                    let x_den = u16::from_be_bytes([d[8], d[9]]) as f64;
+                    let y_den = u16::from_be_bytes([d[10], d[11]]) as f64;
+                    if x_den > 0.0 && y_den > 0.0 {
+                        let mean = 0.5 * (x_den + y_den);
+                        let dpi = match units {
+                            1 => Some(mean),
+                            2 => Some(mean * 2.54),
+                            _ => None,
+                        };
+                        if let Some(v) = dpi.filter(|&v| (10.0..=2400.0).contains(&v)) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            pos += 2 + seg_len;
+        }
+        return None;
+    }
+
+    // 3. TIFF IFD0 `XResolution` (282), `YResolution` (283), `ResolutionUnit` (296)
+    if bytes.len() >= 8 {
+        let le = match &bytes[0..4] {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        let rd_u16 = |off: usize| -> Option<u16> {
+            let b = bytes.get(off..off + 2)?;
+            Some(if le {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            })
+        };
+        let rd_u32 = |off: usize| -> Option<u32> {
+            let b = bytes.get(off..off + 4)?;
+            Some(if le {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            } else {
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            })
+        };
+        let rd_rational = |off: usize| -> Option<f64> {
+            let num = rd_u32(off)? as f64;
+            let den = rd_u32(off + 4)? as f64;
+            (den > 0.0).then_some(num / den)
+        };
+        let ifd_off = rd_u32(4)? as usize;
+        let count = rd_u16(ifd_off)? as usize;
+        let mut x_res = None;
+        let mut y_res = None;
+        let mut res_unit = 2u16; // TIFF default: inches
+        for i in 0..count {
+            let e = ifd_off + 2 + i * 12;
+            let Some(tag) = rd_u16(e) else { break };
+            let Some(field_type) = rd_u16(e + 2) else {
+                break;
+            };
+            match tag {
+                282 if field_type == 5 => {
+                    if let Some(val_off) = rd_u32(e + 8) {
+                        x_res = rd_rational(val_off as usize);
+                    }
+                }
+                283 if field_type == 5 => {
+                    if let Some(val_off) = rd_u32(e + 8) {
+                        y_res = rd_rational(val_off as usize);
+                    }
+                }
+                296 if field_type == 3 => {
+                    if let Some(u) = rd_u16(e + 8) {
+                        res_unit = u;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let raw = match (x_res, y_res) {
+            (Some(x), Some(y)) => Some(0.5 * (x + y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            _ => None,
+        }?;
+        let dpi = match res_unit {
+            2 => Some(raw),
+            3 => Some(raw * 2.54),
+            _ => None,
+        };
+        return dpi.filter(|&v| (10.0..=2400.0).contains(&v));
+    }
+
+    None
 }
 
 /// Rotates a `GrayBuffer` by `-skew_deg` around its center using bilinear interpolation,

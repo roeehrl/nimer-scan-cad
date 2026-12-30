@@ -42,8 +42,8 @@ pub struct PipelineConfig {
 ///
 /// - When `px_per_meter` is provided (`> 0`), scales tolerances linearly relative to the
 ///   `50.0 px/m` reference baseline (and area tolerances quadratically).
-/// - When `px_per_meter` is `None`, scales tolerances from the image diagonal relative to
-///   a `2000 px` reference sheet.
+/// - Else when `dpi` is provided (`> 0`), scales tolerances relative to `150 DPI`.
+/// - Otherwise scales tolerances from the image diagonal relative to a `2000 px` reference sheet.
 ///
 /// `ortho_snap_tolerance_deg` always stays at `0.22°` (micro-jitter only) so real angled
 /// facades (`1°–2°+`) are preserved.
@@ -52,8 +52,19 @@ pub fn adaptive_config_for_image(
     height: u32,
     px_per_meter: Option<f64>,
 ) -> PipelineConfig {
-    let scale = match px_per_meter {
-        Some(ppm) if ppm.is_finite() && ppm > 0.0 => ppm / 50.0,
+    adaptive_config_for_image_with_dpi(width, height, px_per_meter, None)
+}
+
+/// Computes DPI-aware pixel tolerances using explicit `px_per_meter` or raster DPI metadata.
+pub fn adaptive_config_for_image_with_dpi(
+    width: u32,
+    height: u32,
+    px_per_meter: Option<f64>,
+    dpi: Option<f64>,
+) -> PipelineConfig {
+    let scale = match (px_per_meter, dpi) {
+        (Some(ppm), _) if ppm.is_finite() && ppm > 0.0 => ppm / 50.0,
+        (_, Some(d)) if d.is_finite() && d > 0.0 => d / 150.0,
         _ => (width as f64).hypot(height as f64) / 2000.0,
     }
     .clamp(0.25, 8.0);
@@ -86,8 +97,9 @@ pub fn trace_image_bytes_adaptive(
     {
         return Err(ScanError::InvalidScale(s));
     }
-    let (gray, fmt) = GrayBuffer::from_encoded_bytes(bytes)?;
-    Ok(trace_grayscale_adaptive(&gray, px_per_meter, &fmt))
+    let (gray, fmt, dpi) = GrayBuffer::from_encoded_bytes_with_dpi(bytes)?;
+    let cfg = adaptive_config_for_image_with_dpi(gray.width, gray.height, px_per_meter, dpi);
+    Ok(trace_grayscale(&gray, px_per_meter, &fmt, &cfg))
 }
 
 /// Reads and traces a PNG, JPEG, or TIFF raster image from disk using DPI-aware adaptive tolerances.
@@ -100,8 +112,9 @@ pub fn trace_image_path_adaptive(
     {
         return Err(ScanError::InvalidScale(s));
     }
-    let (gray, fmt) = GrayBuffer::from_path(path)?;
-    Ok(trace_grayscale_adaptive(&gray, px_per_meter, &fmt))
+    let (gray, fmt, dpi) = GrayBuffer::from_path_with_dpi(path)?;
+    let cfg = adaptive_config_for_image_with_dpi(gray.width, gray.height, px_per_meter, dpi);
+    Ok(trace_grayscale(&gray, px_per_meter, &fmt, &cfg))
 }
 
 /// Traces an in-memory `GrayBuffer` into a `ScanTraceBundle` (`ScanTraceResult`,

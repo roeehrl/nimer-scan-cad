@@ -240,7 +240,7 @@ fn consolidate_collinear_segments(
                         continue;
                     }
                     if undirected_angle_diff(cur.angle_rad(), cand.angle_rad())
-                        > 4.5f64.to_radians()
+                        > 1.5f64.to_radians()
                     {
                         continue;
                     }
@@ -923,7 +923,7 @@ fn extract_initial_wall_spans(
                 continue;
             }
             let seg_b = &segs[idx_b];
-            if undirected_angle_diff(seg_a.angle_rad(), seg_b.angle_rad()) > 4.5f64.to_radians() {
+            if undirected_angle_diff(seg_a.angle_rad(), seg_b.angle_rad()) > 1.5f64.to_radians() {
                 continue;
             }
             let b_lat = 0.5 * (dot(seg_b.start, normal) + dot(seg_b.end, normal));
@@ -1641,7 +1641,7 @@ fn bridge_walls_across_openings_and_heal_corners(
                     }
                     let cand = &spans[j];
                     if undirected_angle_diff(cur.angle_rad(), cand.angle_rad())
-                        > 5.0f64.to_radians()
+                        > 1.5f64.to_radians()
                     {
                         continue;
                     }
@@ -1728,7 +1728,7 @@ fn bridge_walls_across_openings_and_heal_corners(
     for i in 0..nw {
         for j in (i + 1)..nw {
             let ang = undirected_angle_diff(spans[i].angle_rad(), spans[j].angle_rad());
-            if ang < 18.0f64.to_radians() {
+            if ang < 6.0f64.to_radians() {
                 continue;
             }
             let Some((pt, si, sj)) =

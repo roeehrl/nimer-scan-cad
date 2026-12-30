@@ -1556,7 +1556,8 @@ pub fn regularize_orthogonal_segments(segments: &mut [VectorSegment], tolerance_
     }
     let tol_rad = tolerance_deg.to_radians();
 
-    for seg in segments.iter_mut() {
+    let mut snapped = vec![false; segments.len()];
+    for (seg_idx, seg) in segments.iter_mut().enumerate() {
         let dx = seg.end.x - seg.start.x;
         let dy = seg.end.y - seg.start.y;
         let len = (dx * dx + dy * dy).sqrt();
@@ -1574,12 +1575,102 @@ pub fn regularize_orthogonal_segments(segments: &mut [VectorSegment], tolerance_
             let mid_x = 0.5 * (seg.start.x + seg.end.x);
             seg.start = Point2::new(mid_x - 0.5 * len * sign, mid_y);
             seg.end = Point2::new(mid_x + 0.5 * len * sign, mid_y);
+            snapped[seg_idx] = true;
         } else if dev_v <= tol_rad {
             let mid_x = 0.5 * (seg.start.x + seg.end.x);
             let sign = if dy >= 0.0 { 1.0 } else { -1.0 };
             let mid_y = 0.5 * (seg.start.y + seg.end.y);
             seg.start = Point2::new(mid_x, mid_y - 0.5 * len * sign);
             seg.end = Point2::new(mid_x, mid_y + 0.5 * len * sign);
+            snapped[seg_idx] = true;
+        }
+    }
+
+    // Shared-vertex junction welding: only weld snapped horizontal <-> vertical
+    // corner endpoints within 2.5 px so orthogonal snapping never opens gaps at
+    // L/T/X corners, never tilts snapped segments off-axis, and never moves
+    // un-snapped angled segments.
+    const WELD_RADIUS_PX: f64 = 2.5;
+    let total_pts = segments.len() * 2;
+    let is_horiz = |s: &VectorSegment| (s.end.y - s.start.y).abs() < 1e-6;
+    let is_vert = |s: &VectorSegment| (s.end.x - s.start.x).abs() < 1e-6;
+    let get_pt = |segs: &[VectorSegment], idx: usize| -> Point2 {
+        let s = &segs[idx / 2];
+        if idx % 2 == 0 { s.start } else { s.end }
+    };
+    let mut parent: Vec<usize> = (0..total_pts).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..total_pts {
+        if !snapped[i / 2] {
+            continue;
+        }
+        let pi = get_pt(segments, i);
+        for j in (i + 1)..total_pts {
+            if !snapped[j / 2] {
+                continue;
+            }
+            let pj = get_pt(segments, j);
+            if (pi.x - pj.x).hypot(pi.y - pj.y) <= WELD_RADIUS_PX {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+    let mut clusters: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for i in 0..total_pts {
+        if snapped[i / 2] {
+            clusters.entry(find(&mut parent, i)).or_default().push(i);
+        }
+    }
+    for members in clusters.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let mut h_ys = Vec::new();
+        let mut v_xs = Vec::new();
+        for &m in &members {
+            let s = &segments[m / 2];
+            if is_horiz(s) {
+                h_ys.push(s.start.y);
+            } else if is_vert(s) {
+                v_xs.push(s.start.x);
+            }
+        }
+        // Only weld genuine orthogonal H/V corners so parallel segments stay untouched.
+        if h_ys.is_empty() || v_xs.is_empty() {
+            continue;
+        }
+        let corner_y = h_ys.iter().sum::<f64>() / (h_ys.len() as f64);
+        let corner_x = v_xs.iter().sum::<f64>() / (v_xs.len() as f64);
+        for &m in &members {
+            let s = &mut segments[m / 2];
+            if is_horiz(s) {
+                s.start.y = corner_y;
+                s.end.y = corner_y;
+                if m % 2 == 0 {
+                    s.start.x = corner_x;
+                } else {
+                    s.end.x = corner_x;
+                }
+            } else if is_vert(s) {
+                s.start.x = corner_x;
+                s.end.x = corner_x;
+                if m % 2 == 0 {
+                    s.start.y = corner_y;
+                } else {
+                    s.end.y = corner_y;
+                }
+            }
         }
     }
 }
