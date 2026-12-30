@@ -575,6 +575,10 @@ pub struct ScanTraceResult {
     pub stairs: Vec<TracedStair>,
     pub rooms: Vec<TracedRoom>,
     pub unclassified: Vec<UnclassifiedPrimitive>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocr_texts: Vec<crate::ocr::RecognizedTextLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_hint: Option<crate::ocr::ScanScaleHint>,
 }
 
 // ============================================================================

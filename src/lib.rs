@@ -16,6 +16,7 @@
 //! Low-confidence detections NEVER become usable measurements (`usable_for_measurement: false`)
 //! until explicitly confirmed by a person.
 
+pub mod ocr;
 pub mod preprocess;
 pub mod recognize;
 pub mod synthetic;

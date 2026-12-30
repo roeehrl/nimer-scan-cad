@@ -2639,6 +2639,29 @@ fn build_canonical_document_and_report(
             })
             .collect();
 
+        let detected_use = crate::ocr::classify_scan_room_label(&rm.label);
+        let room_use = if let Some(uk) = detected_use {
+            Val::from_scan(
+                uk.to_string(),
+                0.70,
+                ClassifierCalibration::default(),
+                true,
+                refs.clone(),
+                vec![Reason::new(
+                    "ocr_room_label",
+                    0.70,
+                    format!(
+                        "OCR label '{}' suggests '{uk}' (requires confirmation)",
+                        rm.label
+                    ),
+                )],
+            )
+        } else {
+            Val::unconfirmed_default(
+                "unspecified".to_string(),
+                "room label requires user or OCR input",
+            )
+        };
         spaces.push(BuildingSpace {
             id: rm.id.clone(),
             label: rm.label.clone(),
@@ -2648,10 +2671,7 @@ fn build_canonical_document_and_report(
             polygon: rm.polygon_m.iter().map(|p| [p.x, p.y]).collect(),
             area_m2: rm.area_m2.value,
             measured_area_m2: rm.area_m2.clone(),
-            room_use: Val::unconfirmed_default(
-                "unspecified".to_string(),
-                "room label requires user or OCR input",
-            ),
+            room_use,
             ceiling: Val::unconfirmed_default(2.65, "ceiling height requires section confirmation"),
             stated_area: None,
             refs,
@@ -2848,7 +2868,7 @@ pub fn recognize_plan(
     );
 
     // 6. Closed room connected-component extraction on the wall-sealed plan mask.
-    let rooms = detect_rooms(
+    let mut rooms = detect_rooms(
         pre.binary.width,
         pre.binary.height,
         &walls,
@@ -2858,6 +2878,18 @@ pub fn recognize_plan(
         scale_user_provided,
         config,
     );
+
+    // 6b. Clean-room Hebrew/English OCR (optional tesseract `heb+eng`, built-in template fallback).
+    let ocr_texts = crate::ocr::recognize_text_lines(&pre.deskewed_gray, &pre.binary);
+    let scale_hint = crate::ocr::extract_scale_hint(&ocr_texts);
+    for rm in &mut rooms {
+        if let Some(lbl) = ocr_texts.iter().find(|ln| {
+            point_in_polygon_px(ln.center_px, &rm.polygon_px)
+                && crate::ocr::classify_scan_room_label(&ln.text).is_some()
+        }) {
+            rm.label = lbl.text.clone();
+        }
+    }
 
     // 7. Preserve remaining unclaimed lines/arcs in `unclassified` so nothing disappears silently.
     let mut unclassified = Vec::new();
@@ -2891,6 +2923,8 @@ pub fn recognize_plan(
         stairs,
         rooms,
         unclassified,
+        ocr_texts,
+        scale_hint,
     };
 
     let (document, report) = build_canonical_document_and_report(&trace, format_name, sheet_name);
@@ -2900,4 +2934,25 @@ pub fn recognize_plan(
         document,
         report,
     }
+}
+
+fn point_in_polygon_px(pt: Point2, poly: &[Point2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let pi = poly[i];
+        let pj = poly[j];
+        let crosses = (pi.y > pt.y) != (pj.y > pt.y);
+        if crosses {
+            let x_int = (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x;
+            if pt.x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
 }
